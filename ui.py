@@ -1,7 +1,10 @@
+import hashlib
 import os
+import re
 import sys
-from PySide6.QtCore import Qt, QSize, QTimer
-from PySide6.QtGui import QImageReader, QPainter, QPainterPath, QPixmap
+import threading
+from PySide6.QtCore import QObject, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal
+from PySide6.QtGui import QImage, QImageReader, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -18,6 +21,9 @@ IMG_WIDTH = 164
 MAX_TILE_HEIGHT = 340
 TILE_RADIUS = 6
 COL_GAP = 8
+DEFAULT_PLACEHOLDER_HEIGHT = 140
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v", ".flv", ".wmv"}
+CACHE_FILE_RE = re.compile(r"^([0-9a-f]{20})_(\d+)x(\d+)\.png$")
 
 DEFAULT_STYLE = {
     "window": {
@@ -54,8 +60,110 @@ DEFAULT_STYLE = {
 }
 
 
+def _get_cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    return os.path.join(base, "maempicker")
+
+
+def _cache_key(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    payload = (
+        f"{path}\0{st.st_mtime_ns}\0{st.st_size}\0{IMG_WIDTH}x{MAX_TILE_HEIGHT}r{TILE_RADIUS}"
+    )
+    return hashlib.sha1(payload.encode("utf-8", errors="surrogateescape")).hexdigest()[:20]
+
+
+def _load_or_build_image(path, cache_key, cached_entry, cache_dir):
+    if cached_entry is not None:
+        cached_img = QImage(cached_entry[0])
+        if not cached_img.isNull():
+            return cached_img
+
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if size.isValid() and size.width() > 0:
+        target_h = int(size.height() * (IMG_WIDTH / size.width()))
+        if target_h > MAX_TILE_HEIGHT:
+            scaled = size.scaled(
+                IMG_WIDTH, MAX_TILE_HEIGHT, Qt.AspectRatioMode.KeepAspectRatio
+            )
+        else:
+            scaled = QSize(IMG_WIDTH, max(1, target_h))
+        reader.setScaledSize(scaled)
+
+    image = reader.read()
+    if image.isNull():
+        return None
+
+    rounded = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    rounded.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(rounded)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    clip = QPainterPath()
+    clip.addRoundedRect(0, 0, image.width(), image.height(), TILE_RADIUS, TILE_RADIUS)
+    painter.setClipPath(clip)
+    painter.drawImage(0, 0, image)
+    painter.end()
+
+    if cache_dir and cache_key:
+        cache_path = os.path.join(
+            cache_dir, f"{cache_key}_{rounded.width()}x{rounded.height()}.png"
+        )
+        tmp_path = f"{cache_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            if rounded.save(tmp_path, "PNG"):
+                os.replace(tmp_path, cache_path)
+            elif os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return rounded
+
+
+class _ThumbSignals(QObject):
+    loaded = Signal(str, object)
+
+
+class _ThumbWorker(QRunnable):
+    def __init__(self, path, cache_key, cached_entry, cache_dir, signals, cancel_event):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._path = path
+        self._cache_key = cache_key
+        self._cached_entry = cached_entry
+        self._cache_dir = cache_dir
+        self._signals = signals
+        self._cancel_event = cancel_event
+
+    def run(self):
+        if self._cancel_event.is_set():
+            return
+        image = _load_or_build_image(
+            self._path, self._cache_key, self._cached_entry, self._cache_dir
+        )
+        if not self._cancel_event.is_set():
+            self._signals.loaded.emit(self._path, image)
+
+
 class MemeTile(QLabel):
-    def __init__(self, path, pixmap, on_click):
+    def __init__(
+        self,
+        path,
+        pixmap=None,
+        on_click=None,
+        placeholder_height=DEFAULT_PLACEHOLDER_HEIGHT,
+        is_video=False,
+    ):
         super().__init__()
         self.path = path
         self._on_click = on_click
@@ -68,12 +176,26 @@ class MemeTile(QLabel):
         self.setToolTip(os.path.basename(path))
         self.setFixedWidth(COL_WIDTH)
 
-        if pixmap is not None:
+        if is_video:
+            self._show_fallback()
+        elif pixmap is not None:
             self.setPixmap(pixmap)
         else:
-            self.setText(f"🎬\n{os.path.basename(path)}")
-            self.setWordWrap(True)
-            self.setMinimumHeight(80)
+            self.setMinimumHeight(placeholder_height)
+
+    def _show_fallback(self):
+        self.setText(f"🎬\n{os.path.basename(self.path)}")
+        self.setWordWrap(True)
+        self.setMinimumHeight(80)
+
+    def set_pixmap(self, pixmap):
+        if pixmap is not None:
+            self.setMinimumHeight(0)
+            self.setWordWrap(False)
+            self.setText("")
+            self.setPixmap(pixmap)
+        else:
+            self._show_fallback()
 
     def set_selected(self, selected):
         self.setProperty("selected", selected)
@@ -92,11 +214,29 @@ class MemePickerWindow(QWidget):
         self.search_fn = search_fn
         self.on_select = on_select
         self._pixmap_cache = {}
+        self._key_cache = {}
+        self._disk_cache_index = {}
+        self._cache_dir = self._init_cache_dir()
         self._current_paths = []
         self._columns = 3
         self._tiles = []
+        self._tile_by_path = {}
         self._selected_index = -1
         self._picked = False
+
+        self._cancel_event = threading.Event()
+        self._in_flight = set()
+        self._signals = _ThumbSignals(self)
+        self._signals.loaded.connect(
+            self._on_thumb_loaded, Qt.ConnectionType.QueuedConnection
+        )
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(min(8, max(2, os.cpu_count() or 4)))
+
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(40)
+        self._search_timer.timeout.connect(self._apply_search)
 
         self.setWindowTitle("maempicker")
         self.setWindowFlags(
@@ -136,6 +276,27 @@ class MemePickerWindow(QWidget):
         self._center_on_screen()
         self.search_input.setFocus()
         QTimer.singleShot(50, self._unlock_size)
+
+    def _init_cache_dir(self):
+        cache_dir = _get_cache_dir()
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            with os.scandir(cache_dir) as entries:
+                for entry in entries:
+                    if not entry.is_file():
+                        continue
+                    match = CACHE_FILE_RE.match(entry.name)
+                    if match:
+                        key, w, h = match.groups()
+                        self._disk_cache_index[key] = (entry.path, int(w), int(h))
+            return cache_dir
+        except OSError:
+            return None
+
+    def _get_cache_key(self, path):
+        if path not in self._key_cache:
+            self._key_cache[path] = _cache_key(path)
+        return self._key_cache[path]
 
     def _apply_style(self, user_style):
         merged = {
@@ -210,43 +371,6 @@ class MemePickerWindow(QWidget):
             avail = self.width() - 48
         return max(1, (avail + COL_GAP) // (COL_WIDTH + COL_GAP))
 
-    def _get_pixmap(self, path):
-        if path in self._pixmap_cache:
-            return self._pixmap_cache[path]
-
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        size = reader.size()
-        if size.isValid() and size.width() > 0:
-            target_h = int(size.height() * (IMG_WIDTH / size.width()))
-            if target_h > MAX_TILE_HEIGHT:
-                scaled = size.scaled(
-                    IMG_WIDTH, MAX_TILE_HEIGHT, Qt.AspectRatioMode.KeepAspectRatio
-                )
-            else:
-                scaled = QSize(IMG_WIDTH, max(1, target_h))
-            reader.setScaledSize(scaled)
-
-        image = reader.read()
-        if image.isNull():
-            self._pixmap_cache[path] = None
-            return None
-
-        raw = QPixmap.fromImage(image)
-        rounded = QPixmap(raw.size())
-        rounded.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(rounded)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        clip = QPainterPath()
-        clip.addRoundedRect(0, 0, raw.width(), raw.height(), TILE_RADIUS, TILE_RADIUS)
-        painter.setClipPath(clip)
-        painter.drawPixmap(0, 0, raw)
-        painter.end()
-
-        self._pixmap_cache[path] = rounded
-        return rounded
-
     def _populate(self, paths):
         self._current_paths = paths
         self._columns = self._calc_columns()
@@ -272,15 +396,45 @@ class MemePickerWindow(QWidget):
             col_layouts.append(col)
 
         self._tiles = []
+        self._tile_by_path = {}
         self._selected_index = -1
 
-        for path in paths:
-            pixmap = self._get_pixmap(path)
-            tile = MemeTile(path, pixmap, self._pick_path)
+        for idx, path in enumerate(paths):
+            ext = os.path.splitext(path)[1].lower()
+            if ext in VIDEO_EXTS:
+                self._pixmap_cache[path] = None
+                tile = MemeTile(path, on_click=self._pick_path, is_video=True)
+                est_h = 80
+            elif path in self._pixmap_cache:
+                pixmap = self._pixmap_cache[path]
+                tile = MemeTile(path, pixmap=pixmap, on_click=self._pick_path, is_video=(pixmap is None))
+                est_h = pixmap.height() if pixmap else 80
+            else:
+                key = self._get_cache_key(path)
+                cached_entry = self._disk_cache_index.get(key) if key else None
+                est_h = cached_entry[2] if cached_entry else DEFAULT_PLACEHOLDER_HEIGHT
+                tile = MemeTile(
+                    path,
+                    pixmap=None,
+                    on_click=self._pick_path,
+                    placeholder_height=est_h,
+                )
+                self._tile_by_path[path] = tile
+                if path not in self._in_flight:
+                    self._in_flight.add(path)
+                    worker = _ThumbWorker(
+                        path,
+                        key,
+                        cached_entry,
+                        self._cache_dir,
+                        self._signals,
+                        self._cancel_event,
+                    )
+                    self._pool.start(worker, priority=max(0, 1000 - idx))
 
             shortest = col_heights.index(min(col_heights))
             col_layouts[shortest].addWidget(tile)
-            col_heights[shortest] += (pixmap.height() if pixmap else 80) + 16
+            col_heights[shortest] += est_h + 16
             self._tiles.append(tile)
 
         for col in col_layouts:
@@ -289,6 +443,20 @@ class MemePickerWindow(QWidget):
         self.scroll.setWidget(content)
         if self._tiles:
             self._select(0)
+
+    def _on_thumb_loaded(self, path, image):
+        self._in_flight.discard(path)
+        if self._cancel_event.is_set():
+            return
+        pixmap = (
+            QPixmap.fromImage(image)
+            if (image is not None and not image.isNull())
+            else None
+        )
+        self._pixmap_cache[path] = pixmap
+        tile = self._tile_by_path.get(path)
+        if tile is not None:
+            tile.set_pixmap(pixmap)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -306,12 +474,18 @@ class MemePickerWindow(QWidget):
         tile.set_selected(True)
         self.scroll.ensureWidgetVisible(tile)
 
-    def _on_search_changed(self, text):
-        query = text.strip()
+    def _on_search_changed(self, _text):
+        self._search_timer.start()
+
+    def _apply_search(self):
+        query = self.search_input.text().strip()
         matches = self.search_fn(query) if query else self.all_memes
         self._populate(matches)
 
     def _pick_selected(self):
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._apply_search()
         if 0 <= self._selected_index < len(self._tiles):
             self._pick_path(self._tiles[self._selected_index].path)
 
@@ -321,6 +495,13 @@ class MemePickerWindow(QWidget):
         self._picked = True
         self.on_select(path)
         self.close()
+
+    def closeEvent(self, event):
+        self._search_timer.stop()
+        self._cancel_event.set()
+        self._pool.clear()
+        self._pool.waitForDone(1500)
+        super().closeEvent(event)
 
     def keyPressEvent(self, event):
         key = event.key()

@@ -17,15 +17,17 @@ def list_files_recursive(path='.'):
             maems.append(full_path)
 
 def read_config():
-    with open("config.yaml") as file:
+    config_path = pathlib.Path(__file__).resolve().parent / "config.yaml"
+    with open(config_path) as file:
         return yaml.safe_load(file)
 
 def search(whatto):
-    results = []
-    for i in maems:
-        if re.search((whatto), i, re.IGNORECASE):
-            results.append(i)
-    return results
+    try:
+        pattern = re.compile(whatto, re.IGNORECASE)
+        return [i for i in maems if pattern.search(i)]
+    except re.error:
+        needle = whatto.lower()
+        return [i for i in maems if needle in i.lower()]
 
 def pick(path):
     if sys.platform.startswith("linux"):
@@ -41,7 +43,6 @@ def pick(path):
     else:
         print("UNKNOWN OS!")
         
-print(read_config())
 config = read_config()
 
 list_files_recursive(config["storage"]["memes"])
